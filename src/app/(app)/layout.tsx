@@ -1,10 +1,23 @@
+import { Suspense } from "react";
 import { Sidebar } from "@/components/layout/sidebar";
+import { requireUser } from "@/lib/auth";
+
+async function AuthGate({ children }: { children: React.ReactNode }) {
+  await requireUser();
+  return <>{children}</>;
+}
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex min-h-screen">
       <Sidebar />
-      <div className="flex min-w-0 flex-1 flex-col">{children}</div>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <Suspense
+          fallback={<div className="p-6 text-sm text-muted">Loading…</div>}
+        >
+          <AuthGate>{children}</AuthGate>
+        </Suspense>
+      </div>
     </div>
   );
 }
