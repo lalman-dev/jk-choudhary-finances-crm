@@ -13,7 +13,8 @@
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "db:check": "node scripts/db-check.mjs"
+    "db:check": "node scripts/db-check.mjs",
+    "db:peek": "node scripts/customers-peek.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",
