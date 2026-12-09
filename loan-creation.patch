@@ -1,0 +1,1254 @@
+diff --git a/src/app/(app)/customers/[id]/loans/new/actions.ts b/src/app/(app)/customers/[id]/loans/new/actions.ts
+new file mode 100644
+index 0000000..e11582b
+--- /dev/null
++++ b/src/app/(app)/customers/[id]/loans/new/actions.ts
+@@ -0,0 +1,103 @@
++"use server";
++
++import { redirect } from "next/navigation";
++import { and, eq, isNull } from "drizzle-orm";
++import { db } from "@/db";
++import { customers, loans } from "@/db/schema";
++import { requireUser } from "@/lib/auth";
++import { writeAudit } from "@/lib/audit";
++import { computeLoanTerms } from "@/lib/loan-terms";
++import { loanInput } from "@/lib/validation/loan";
++
++export type LoanFormState = {
++  errors?: Record<string, string>;
++};
++
++export async function createLoan(
++  _: LoanFormState,
++  formData: FormData,
++): Promise<LoanFormState> {
++  const user = await requireUser();
++
++  const raw: Record<string, string> = {};
++  for (const [k, v] of formData.entries())
++    if (typeof v === "string") raw[k] = v;
++
++  const parsed = loanInput.safeParse(raw);
++  if (!parsed.success) {
++    const errors: Record<string, string> = {};
++    for (const issue of parsed.error.issues) {
++      const key = issue.path[0] === "customerId" ? "form" : String(issue.path[0]);
++      errors[key] ??= issue.message;
++    }
++    if (errors.form) errors.form = "This customer could not be found.";
++    return { errors };
++  }
++  const input = parsed.data;
++
++  const [customer] = await db
++    .select({ id: customers.id })
++    .from(customers)
++    .where(and(eq(customers.id, input.customerId), isNull(customers.archivedAt)));
++  if (!customer)
++    return { errors: { form: "This customer could not be found." } };
++
++  const result = computeLoanTerms({
++    principalPaise: input.principal,
++    repaymentFrequency: input.repaymentFrequency,
++    useDefaultTerms: input.useDefaultTerms,
++    installmentAmountPaise: input.installmentAmount,
++    installmentCount: input.installmentCount,
++  });
++  if (!result.ok) return { errors: result.errors };
++  const { terms } = result;
++
++  try {
++    await db.transaction(async (tx) => {
++      // loanReference and status are never set here: the database sequence
++      // generates the reference and the column default sets "draft".
++      const [row] = await tx
++        .insert(loans)
++        .values({
++          customerId: customer.id,
++          principalPaise: terms.principalPaise,
++          financingChargePaise: terms.financingChargePaise,
++          totalRepaymentPaise: terms.totalRepaymentPaise,
++          repaymentFrequency: input.repaymentFrequency,
++          installmentAmountPaise: terms.installmentAmountPaise,
++          installmentCount: terms.installmentCount,
++          firstCollectionDate: input.firstCollectionDate,
++          negotiatedTerms: input.negotiatedTerms,
++        })
++        .returning({ id: loans.id, loanReference: loans.loanReference });
++
++      await writeAudit(
++        {
++          actorId: user.id,
++          action: "loan.create",
++          entityType: "loan",
++          entityId: row.id,
++          // Money is stored as strings in audit metadata: bigint cannot be
++          // serialized to JSON.
++          metadata: {
++            loanReference: row.loanReference,
++            customerId: customer.id,
++            principalPaise: terms.principalPaise.toString(),
++            totalRepaymentPaise: terms.totalRepaymentPaise.toString(),
++          },
++        },
++        tx,
++      );
++    });
++  } catch (error) {
++    console.error(
++      "loan.create failed:",
++      error instanceof Error ? error.message : "unknown error",
++    );
++    return {
++      errors: { form: "The loan could not be saved. Please try again." },
++    };
++  }
++
++  redirect(`/customers/${customer.id}`);
++}
+diff --git a/src/app/(app)/customers/[id]/loans/new/loan-form.tsx b/src/app/(app)/customers/[id]/loans/new/loan-form.tsx
+new file mode 100644
+index 0000000..2e567f8
+--- /dev/null
++++ b/src/app/(app)/customers/[id]/loans/new/loan-form.tsx
+@@ -0,0 +1,380 @@
++"use client";
++
++import Link from "next/link";
++import { useActionState, useState } from "react";
++import { computeLoanTerms, defaultDailyTerms } from "@/lib/loan-terms";
++import type { RepaymentFrequency } from "@/lib/loan-terms";
++import {
++  formatPaise,
++  paiseToRupeesString,
++  parseRupeesToPaise,
++} from "@/lib/money";
++import { createLoan, type LoanFormState } from "./actions";
++
++const inputClass =
++  "w-full rounded-lg border border-line bg-surface px-3 py-2.5 text-sm outline-none focus:border-gold-500 focus:ring-2 focus:ring-gold-500/30 read-only:bg-paper read-only:text-muted";
++
++const fieldsetClass =
++  "rounded-(--radius-card) border border-line bg-surface p-6 shadow-(--shadow-card)";
++
++function FieldError({ id, message }: { id: string; message?: string }) {
++  if (!message) return null;
++  return (
++    <p id={`${id}-error`} role="alert" className="mt-1 text-xs text-danger">
++      {message}
++    </p>
++  );
++}
++
++function Row({
++  label,
++  value,
++  note,
++  strong,
++}: {
++  label: string;
++  value: string;
++  note?: string;
++  strong?: boolean;
++}) {
++  return (
++    <div className="flex items-baseline justify-between gap-4 py-2">
++      <dt className="text-sm text-muted">
++        {label}
++        {note ? <span className="block text-xs">{note}</span> : null}
++      </dt>
++      <dd
++        className={`tabular text-right ${strong ? "text-lg font-semibold" : "text-sm font-medium"}`}
++      >
++        {value}
++      </dd>
++    </div>
++  );
++}
++
++export function LoanForm({
++  customerId,
++  customerName,
++}: {
++  customerId: string;
++  customerName: string;
++}) {
++  const [state, action, pending] = useActionState<LoanFormState, FormData>(
++    createLoan,
++    {},
++  );
++
++  const [principal, setPrincipal] = useState("");
++  const [frequency, setFrequency] = useState<RepaymentFrequency>("daily");
++  const [useDefault, setUseDefault] = useState(true);
++  const [installment, setInstallment] = useState("");
++  const [count, setCount] = useState("");
++
++  const principalPaise = parseRupeesToPaise(principal);
++  const standard = useDefault && frequency === "daily";
++  const defaults = principalPaise ? defaultDailyTerms(principalPaise) : null;
++
++  // What the owner sees in the installment fields.
++  const installmentValue = standard
++    ? defaults
++      ? paiseToRupeesString(defaults.installmentAmountPaise)
++      : ""
++    : installment;
++  const countValue = standard
++    ? defaults
++      ? String(defaults.installmentCount)
++      : ""
++    : count;
++
++  const installmentPaise = parseRupeesToPaise(installmentValue);
++  const countNumber = /^\d{1,4}$/.test(countValue)
++    ? Number(countValue)
++    : undefined;
++
++  const calculation =
++    principalPaise !== null && principalPaise > BigInt(0)
++      ? computeLoanTerms({
++          principalPaise,
++          repaymentFrequency: frequency,
++          useDefaultTerms: standard,
++          installmentAmountPaise: installmentPaise ?? undefined,
++          installmentCount: countNumber,
++        })
++      : null;
++
++  const errors = state.errors ?? {};
++  const unit = frequency === "daily" ? "Daily" : "Monthly";
++
++  function switchToCustom() {
++    // Start custom terms from the standard numbers so they are easy to adjust.
++    if (defaults) {
++      setInstallment(paiseToRupeesString(defaults.installmentAmountPaise));
++      setCount(String(defaults.installmentCount));
++    }
++    setUseDefault(false);
++  }
++
++  function changeFrequency(next: RepaymentFrequency) {
++    if (next === "monthly" && useDefault) switchToCustom();
++    setFrequency(next);
++  }
++
++  return (
++    <form action={action} className="max-w-4xl space-y-6">
++      <input type="hidden" name="customerId" value={customerId} />
++
++      {errors.form ? (
++        <p
++          role="alert"
++          className="rounded-lg bg-danger/10 px-4 py-2 text-sm text-danger"
++        >
++          {errors.form}
++        </p>
++      ) : null}
++
++      <fieldset className={fieldsetClass}>
++        <legend className="px-2 text-sm font-semibold">Loan details</legend>
++        <p className="mb-4 text-sm text-muted">
++          Customer: <span className="font-medium text-text">{customerName}</span>
++        </p>
++        <div className="grid gap-4 sm:grid-cols-2">
++          <div>
++            <label htmlFor="principal" className="mb-1 block text-sm font-medium">
++              Amount to lend (₹)
++              <span className="text-danger"> *</span>
++            </label>
++            <input
++              id="principal"
++              name="principal"
++              type="text"
++              inputMode="decimal"
++              autoComplete="off"
++              required
++              value={principal}
++              onChange={(e) => setPrincipal(e.target.value)}
++              aria-invalid={errors.principal ? true : undefined}
++              aria-describedby={errors.principal ? "principal-error" : undefined}
++              className={inputClass}
++            />
++            <FieldError id="principal" message={errors.principal} />
++          </div>
++          <div>
++            <label
++              htmlFor="repaymentFrequency"
++              className="mb-1 block text-sm font-medium"
++            >
++              Repayment
++              <span className="text-danger"> *</span>
++            </label>
++            <select
++              id="repaymentFrequency"
++              name="repaymentFrequency"
++              value={frequency}
++              onChange={(e) =>
++                changeFrequency(e.target.value as RepaymentFrequency)
++              }
++              aria-invalid={errors.repaymentFrequency ? true : undefined}
++              aria-describedby={
++                errors.repaymentFrequency ? "repaymentFrequency-error" : undefined
++              }
++              className={inputClass}
++            >
++              <option value="daily">Daily</option>
++              <option value="monthly">Monthly</option>
++            </select>
++            <FieldError
++              id="repaymentFrequency"
++              message={errors.repaymentFrequency}
++            />
++          </div>
++        </div>
++      </fieldset>
++
++      <fieldset className={fieldsetClass}>
++        <legend className="px-2 text-sm font-semibold">Repayment terms</legend>
++
++        {frequency === "daily" ? (
++          <div className="mb-4">
++            <label className="flex items-start gap-2 text-sm">
++              <input
++                type="checkbox"
++                name="useDefaultTerms"
++                checked={useDefault}
++                onChange={(e) =>
++                  e.target.checked ? setUseDefault(true) : switchToCustom()
++                }
++                className="mt-0.5 size-4 accent-gold-600"
++              />
++              <span>
++                <span className="font-medium">Use standard daily terms</span>
++                <span className="block text-xs text-muted">
++                  Installment is the amount ÷ 100, collected over 120
++                  installments.
++                </span>
++              </span>
++            </label>
++          </div>
++        ) : null}
++
++        <div className="grid gap-4 sm:grid-cols-2">
++          <div>
++            <label
++              htmlFor="installmentAmount"
++              className="mb-1 block text-sm font-medium"
++            >
++              {unit} installment (₹)
++            </label>
++            <input
++              id="installmentAmount"
++              name="installmentAmount"
++              type="text"
++              inputMode="decimal"
++              autoComplete="off"
++              readOnly={standard}
++              value={installmentValue}
++              onChange={(e) => setInstallment(e.target.value)}
++              aria-invalid={errors.installmentAmount ? true : undefined}
++              aria-describedby={
++                errors.installmentAmount ? "installmentAmount-error" : undefined
++              }
++              className={inputClass}
++            />
++            <FieldError
++              id="installmentAmount"
++              message={errors.installmentAmount}
++            />
++          </div>
++          <div>
++            <label
++              htmlFor="installmentCount"
++              className="mb-1 block text-sm font-medium"
++            >
++              Number of installments
++            </label>
++            <input
++              id="installmentCount"
++              name="installmentCount"
++              type="text"
++              inputMode="numeric"
++              autoComplete="off"
++              readOnly={standard}
++              value={countValue}
++              onChange={(e) => setCount(e.target.value)}
++              aria-invalid={errors.installmentCount ? true : undefined}
++              aria-describedby={
++                errors.installmentCount ? "installmentCount-error" : undefined
++              }
++              className={inputClass}
++            />
++            <FieldError id="installmentCount" message={errors.installmentCount} />
++          </div>
++          <div>
++            <label
++              htmlFor="firstCollectionDate"
++              className="mb-1 block text-sm font-medium"
++            >
++              First collection date
++            </label>
++            <input
++              id="firstCollectionDate"
++              name="firstCollectionDate"
++              type="date"
++              aria-invalid={errors.firstCollectionDate ? true : undefined}
++              aria-describedby={
++                errors.firstCollectionDate
++                  ? "firstCollectionDate-error"
++                  : undefined
++              }
++              className={inputClass}
++            />
++            <p className="mt-1 text-xs text-muted">
++              Optional. You can set it later.
++            </p>
++            <FieldError
++              id="firstCollectionDate"
++              message={errors.firstCollectionDate}
++            />
++          </div>
++        </div>
++
++        <div className="mt-4">
++          <label
++            htmlFor="negotiatedTerms"
++            className="mb-1 block text-sm font-medium"
++          >
++            Negotiated terms and notes
++          </label>
++          <textarea
++            id="negotiatedTerms"
++            name="negotiatedTerms"
++            rows={3}
++            className={inputClass}
++          />
++          <FieldError id="negotiatedTerms" message={errors.negotiatedTerms} />
++        </div>
++      </fieldset>
++
++      <section
++        aria-labelledby="calculation"
++        className="rounded-(--radius-card) border border-line bg-surface p-6 shadow-(--shadow-card)"
++      >
++        <h2 id="calculation" className="mb-2 text-sm font-semibold">
++          Loan calculation
++        </h2>
++        {calculation?.ok ? (
++          <dl className="divide-y divide-line">
++            <Row
++              label="Money lent"
++              value={formatPaise(calculation.terms.principalPaise)}
++            />
++            <Row
++              label={`${unit} installment`}
++              value={formatPaise(calculation.terms.installmentAmountPaise)}
++            />
++            <Row
++              label="Number of installments"
++              value={String(calculation.terms.installmentCount)}
++            />
++            <Row
++              label="Total repayment"
++              note={`${formatPaise(calculation.terms.installmentAmountPaise)} × ${calculation.terms.installmentCount}`}
++              value={formatPaise(calculation.terms.totalRepaymentPaise)}
++              strong
++            />
++            <Row
++              label="Financing charge"
++              note="Total repayment minus money lent"
++              value={formatPaise(calculation.terms.financingChargePaise)}
++            />
++          </dl>
++        ) : (
++          <p className="text-sm text-muted">
++            {calculation && !calculation.ok
++              ? Object.values(calculation.errors)[0]
++              : "Enter the amount to lend to see the calculation."}
++          </p>
++        )}
++      </section>
++
++      <div className="flex items-center gap-3">
++        <button
++          type="submit"
++          disabled={pending}
++          className="rounded-lg bg-ink-950 px-5 py-2.5 text-sm font-semibold text-gold-400 hover:bg-ink-800 disabled:opacity-60"
++        >
++          {pending ? "Saving…" : "Save loan as draft"}
++        </button>
++        <Link
++          href={`/customers/${customerId}`}
++          className="text-sm text-muted hover:text-text"
++        >
++          Cancel
++        </Link>
++      </div>
++      <p className="text-xs text-muted">
++        Saving creates a draft. Approval and disbursement are separate steps
++        that you do yourself.
++      </p>
++    </form>
++  );
++}
+diff --git a/src/app/(app)/customers/[id]/loans/new/page.tsx b/src/app/(app)/customers/[id]/loans/new/page.tsx
+new file mode 100644
+index 0000000..accafe6
+--- /dev/null
++++ b/src/app/(app)/customers/[id]/loans/new/page.tsx
+@@ -0,0 +1,46 @@
++import type { Metadata } from "next";
++import Link from "next/link";
++import { notFound, redirect } from "next/navigation";
++import { eq } from "drizzle-orm";
++import { z } from "zod";
++import { db } from "@/db";
++import { customers } from "@/db/schema";
++import { Header } from "@/components/layout/header";
++import { requireUser } from "@/lib/auth";
++import { LoanForm } from "./loan-form";
++
++export const metadata: Metadata = { title: "Create loan" };
++
++export default async function NewLoanPage({
++  params,
++}: {
++  params: Promise<{ id: string }>;
++}) {
++  await requireUser();
++
++  const { id } = await params;
++  if (!z.uuid().safeParse(id).success) notFound();
++
++  const [customer] = await db
++    .select({ fullName: customers.fullName, archivedAt: customers.archivedAt })
++    .from(customers)
++    .where(eq(customers.id, id));
++
++  if (!customer) notFound();
++  if (customer.archivedAt) redirect(`/customers/${id}`);
++
++  return (
++    <>
++      <Header title="Create loan" />
++      <main className="flex-1 space-y-6 p-6">
++        <Link
++          href={`/customers/${id}`}
++          className="text-sm text-muted hover:text-text"
++        >
++          ← Back to {customer.fullName}
++        </Link>
++        <LoanForm customerId={id} customerName={customer.fullName} />
++      </main>
++    </>
++  );
++}
+diff --git a/src/app/(app)/customers/[id]/page.tsx b/src/app/(app)/customers/[id]/page.tsx
+index a453a36..40aab7c 100644
+--- a/src/app/(app)/customers/[id]/page.tsx
++++ b/src/app/(app)/customers/[id]/page.tsx
+@@ -1,12 +1,14 @@
+ import type { Metadata } from "next";
+ import Link from "next/link";
+ import { notFound } from "next/navigation";
+-import { eq } from "drizzle-orm";
++import { desc, eq } from "drizzle-orm";
+ import { z } from "zod";
+ import { db } from "@/db";
+-import { customers } from "@/db/schema";
++import { customers, loans } from "@/db/schema";
+ import { Header } from "@/components/layout/header";
+ import { maskAadhaar, maskPan } from "@/lib/identity";
++import { LOAN_STATUS_LABELS } from "@/lib/loan-status";
++import { formatPaise } from "@/lib/money";
+ 
+ export const metadata: Metadata = { title: "Customer" };
+ 
+@@ -82,13 +84,39 @@ export default async function CustomerDetailPage({
+ 
+   if (!c) notFound();
+ 
++  const customerLoans = await db
++    .select({
++      id: loans.id,
++      loanReference: loans.loanReference,
++      status: loans.status,
++      principalPaise: loans.principalPaise,
++      totalRepaymentPaise: loans.totalRepaymentPaise,
++      repaymentFrequency: loans.repaymentFrequency,
++      installmentAmountPaise: loans.installmentAmountPaise,
++      installmentCount: loans.installmentCount,
++      firstCollectionDate: loans.firstCollectionDate,
++    })
++    .from(loans)
++    .where(eq(loans.customerId, id))
++    .orderBy(desc(loans.createdAt));
++
+   return (
+     <>
+       <Header title={c.fullName} />
+       <main className="flex-1 space-y-6 p-6">
+-        <Link href="/customers" className="text-sm text-muted hover:text-text">
+-          ← All customers
+-        </Link>
++        <div className="flex items-center justify-between gap-3">
++          <Link href="/customers" className="text-sm text-muted hover:text-text">
++            ← All customers
++          </Link>
++          {c.archivedAt ? null : (
++            <Link
++              href={`/customers/${id}/loans/new`}
++              className="rounded-lg bg-ink-950 px-4 py-2.5 text-sm font-semibold text-gold-400 hover:bg-ink-800"
++            >
++              Create loan
++            </Link>
++          )}
++        </div>
+         {c.archivedAt ? (
+           <p className="rounded-lg bg-warning/10 px-4 py-2 text-sm text-warning">
+             This customer is archived.
+@@ -124,9 +152,67 @@ export default async function CustomerDetailPage({
+             {c.notes || "—"}
+           </div>
+         </Section>
++        <section className="rounded-(--radius-card) border border-line bg-surface shadow-(--shadow-card)">
++          <h2 className="px-6 pt-6 text-sm font-semibold">Loans</h2>
++          {customerLoans.length === 0 ? (
++            <p className="px-6 pb-6 pt-3 text-sm text-muted">
++              No loans yet. Use Create loan to add the first one.
++            </p>
++          ) : (
++            <div className="overflow-x-auto pt-3">
++              <table className="w-full text-left text-sm">
++                <thead className="border-y border-line text-muted">
++                  <tr>
++                    <th className="px-6 py-3 font-medium">Reference</th>
++                    <th className="px-4 py-3 font-medium">Status</th>
++                    <th className="px-4 py-3 font-medium">Money lent</th>
++                    <th className="px-4 py-3 font-medium">Installment</th>
++                    <th className="px-4 py-3 font-medium">Total repayment</th>
++                    <th className="px-4 py-3 font-medium">First collection</th>
++                  </tr>
++                </thead>
++                <tbody>
++                  {customerLoans.map((l) => (
++                    <tr
++                      key={l.id}
++                      className="border-b border-line last:border-0"
++                    >
++                      <td className="tabular px-6 py-3 font-medium">
++                        {l.loanReference}
++                      </td>
++                      <td className="px-4 py-3">
++                        <span className="rounded-full bg-paper px-2.5 py-0.5 text-xs font-medium">
++                          {LOAN_STATUS_LABELS[l.status]}
++                        </span>
++                      </td>
++                      <td className="tabular px-4 py-3">
++                        {formatPaise(l.principalPaise)}
++                      </td>
++                      <td className="tabular px-4 py-3">
++                        {formatPaise(l.installmentAmountPaise)}{" "}
++                        <span className="text-muted">
++                          × {l.installmentCount}{" "}
++                          {l.repaymentFrequency === "daily"
++                            ? "daily"
++                            : "monthly"}
++                        </span>
++                      </td>
++                      <td className="tabular px-4 py-3">
++                        {formatPaise(l.totalRepaymentPaise)}
++                      </td>
++                      <td className="tabular px-4 py-3">
++                        {formatDate(l.firstCollectionDate)}
++                      </td>
++                    </tr>
++                  ))}
++                </tbody>
++              </table>
++            </div>
++          )}
++        </section>
+         <p className="text-sm text-muted">
+-          Loans, repayment history and documents will appear here once those
+-          features are built.
++          Repayment history and documents will appear here once those features
++          are built.
+         </p>
+       </main>
+     </>
+diff --git a/src/lib/audit.ts b/src/lib/audit.ts
+index 53b61aa..3936441 100644
+--- a/src/lib/audit.ts
++++ b/src/lib/audit.ts
+@@ -2,12 +2,19 @@ import "server-only";
+ import { db } from "@/db";
+ import { auditLog } from "@/db/schema";
+ 
+-export async function writeAudit(entry: {
+-  actorId: string;
+-  action: string;
+-  entityType: string;
+-  entityId?: string;
+-  metadata?: Record<string, unknown>;
+-}) {
+-  await db.insert(auditLog).values(entry);
++// Pass a transaction as `executor` to write the audit entry atomically with
++// the change it describes.
++type AuditExecutor = Pick<typeof db, "insert">;
++
++export async function writeAudit(
++  entry: {
++    actorId: string;
++    action: string;
++    entityType: string;
++    entityId?: string;
++    metadata?: Record<string, unknown>;
++  },
++  executor: AuditExecutor = db,
++) {
++  await executor.insert(auditLog).values(entry);
+ }
+diff --git a/src/lib/loan-status.ts b/src/lib/loan-status.ts
+new file mode 100644
+index 0000000..3f2710f
+--- /dev/null
++++ b/src/lib/loan-status.ts
+@@ -0,0 +1,16 @@
++import type { loanStatuses } from "@/db/schema";
++
++export type LoanStatus = (typeof loanStatuses)[number];
++
++export const LOAN_STATUS_LABELS: Record<LoanStatus, string> = {
++  draft: "Draft",
++  under_review: "Under review",
++  approved: "Approved",
++  rejected: "Rejected",
++  disbursed: "Disbursed",
++  active: "Active",
++  overdue: "Overdue",
++  completed: "Completed",
++  closed: "Closed",
++  restructured: "Restructured",
++};
+diff --git a/src/lib/loan-terms.test.ts b/src/lib/loan-terms.test.ts
+new file mode 100644
+index 0000000..c490900
+--- /dev/null
++++ b/src/lib/loan-terms.test.ts
+@@ -0,0 +1,133 @@
++import { describe, expect, it } from "vitest";
++import { computeLoanTerms, defaultDailyTerms } from "@/lib/loan-terms";
++import { parseRupeesToPaise } from "@/lib/money";
++
++const paise = (rupees: string) => parseRupeesToPaise(rupees) as bigint;
++
++describe("defaultDailyTerms", () => {
++  // Worked examples from the product specification.
++  it.each([
++    ["5000", "50", "6000"],
++    ["10000", "100", "12000"],
++    ["15000", "150", "18000"],
++    ["20000", "200", "24000"],
++    ["25000", "250", "30000"],
++  ])("₹%s -> ₹%s daily -> ₹%s total", (principal, daily, total) => {
++    const r = computeLoanTerms({
++      principalPaise: paise(principal),
++      repaymentFrequency: "daily",
++      useDefaultTerms: true,
++    });
++    expect(r.ok).toBe(true);
++    if (!r.ok) return;
++    expect(r.terms.installmentAmountPaise).toBe(paise(daily));
++    expect(r.terms.installmentCount).toBe(120);
++    expect(r.terms.totalRepaymentPaise).toBe(paise(total));
++    expect(r.terms.financingChargePaise).toBe(
++      paise(total) - paise(principal),
++    );
++  });
++
++  it("is unavailable when principal / 100 is not whole paise", () => {
++    expect(defaultDailyTerms(BigInt(1000050))).toBeNull();
++    expect(defaultDailyTerms(BigInt(0))).toBeNull();
++    expect(defaultDailyTerms(BigInt(1000000))).not.toBeNull();
++  });
++});
++
++describe("computeLoanTerms", () => {
++  it("rejects standard terms for monthly loans", () => {
++    const r = computeLoanTerms({
++      principalPaise: paise("10000"),
++      repaymentFrequency: "monthly",
++      useDefaultTerms: true,
++    });
++    expect(r.ok).toBe(false);
++    if (!r.ok) expect(r.errors.repaymentFrequency).toBeDefined();
++  });
++
++  it("rejects standard terms for a principal with paise", () => {
++    const r = computeLoanTerms({
++      principalPaise: paise("10000.50"),
++      repaymentFrequency: "daily",
++      useDefaultTerms: true,
++    });
++    expect(r.ok).toBe(false);
++    if (!r.ok) expect(r.errors.principal).toBeDefined();
++  });
++
++  it("calculates custom monthly terms", () => {
++    const r = computeLoanTerms({
++      principalPaise: paise("10000"),
++      repaymentFrequency: "monthly",
++      useDefaultTerms: false,
++      installmentAmountPaise: paise("1100"),
++      installmentCount: 12,
++    });
++    expect(r.ok).toBe(true);
++    if (!r.ok) return;
++    expect(r.terms.totalRepaymentPaise).toBe(paise("13200"));
++    expect(r.terms.financingChargePaise).toBe(paise("3200"));
++  });
++
++  it("ignores submitted installment values when standard terms are on", () => {
++    const r = computeLoanTerms({
++      principalPaise: paise("10000"),
++      repaymentFrequency: "daily",
++      useDefaultTerms: true,
++      installmentAmountPaise: paise("1"),
++      installmentCount: 1,
++    });
++    expect(r.ok && r.terms.installmentAmountPaise).toBe(paise("100"));
++  });
++
++  it("requires installment fields for custom terms", () => {
++    const r = computeLoanTerms({
++      principalPaise: paise("10000"),
++      repaymentFrequency: "daily",
++      useDefaultTerms: false,
++    });
++    expect(r.ok).toBe(false);
++    if (!r.ok) {
++      expect(r.errors.installmentAmount).toBeDefined();
++      expect(r.errors.installmentCount).toBeDefined();
++    }
++  });
++
++  it("rejects terms that repay less than the money lent", () => {
++    const r = computeLoanTerms({
++      principalPaise: paise("10000"),
++      repaymentFrequency: "daily",
++      useDefaultTerms: false,
++      installmentAmountPaise: paise("50"),
++      installmentCount: 100,
++    });
++    expect(r.ok).toBe(false);
++  });
++
++  it("allows a zero financing charge (total equals principal)", () => {
++    const r = computeLoanTerms({
++      principalPaise: paise("10000"),
++      repaymentFrequency: "daily",
++      useDefaultTerms: false,
++      installmentAmountPaise: paise("100"),
++      installmentCount: 100,
++    });
++    expect(r.ok && r.terms.financingChargePaise).toBe(BigInt(0));
++  });
++
++  it("keeps total = principal + financing charge exactly", () => {
++    const r = computeLoanTerms({
++      principalPaise: paise("12345.67"),
++      repaymentFrequency: "monthly",
++      useDefaultTerms: false,
++      installmentAmountPaise: paise("1111.11"),
++      installmentCount: 13,
++    });
++    expect(r.ok).toBe(true);
++    if (r.ok)
++      expect(r.terms.totalRepaymentPaise).toBe(
++        r.terms.principalPaise + r.terms.financingChargePaise,
++      );
++  });
++});
+diff --git a/src/lib/loan-terms.ts b/src/lib/loan-terms.ts
+new file mode 100644
+index 0000000..2be7eea
+--- /dev/null
++++ b/src/lib/loan-terms.ts
+@@ -0,0 +1,117 @@
++import { ZERO } from "@/lib/money";
++
++export type RepaymentFrequency = "daily" | "monthly";
++
++// Standard daily product agreed with the owner:
++// installment = principal / 100, 120 scheduled collection entries,
++// total repayment = installment x 120.
++const DEFAULT_DAILY_DIVISOR = BigInt(100);
++export const DEFAULT_DAILY_INSTALLMENT_COUNT = 120;
++
++/** Longest schedule the form accepts. A typo guard only, not a business rule. */
++export const MAX_INSTALLMENT_COUNT = 1000;
++
++export type LoanTermsInput = {
++  principalPaise: bigint;
++  repaymentFrequency: RepaymentFrequency;
++  useDefaultTerms: boolean;
++  installmentAmountPaise?: bigint;
++  installmentCount?: number;
++};
++
++export type LoanTerms = {
++  principalPaise: bigint;
++  installmentAmountPaise: bigint;
++  installmentCount: number;
++  totalRepaymentPaise: bigint;
++  financingChargePaise: bigint;
++};
++
++export type LoanTermsResult =
++  | { ok: true; terms: LoanTerms }
++  | { ok: false; errors: Record<string, string> };
++
++/** Standard daily terms, or null when principal / 100 is not a whole number of paise. */
++export function defaultDailyTerms(
++  principalPaise: bigint,
++): { installmentAmountPaise: bigint; installmentCount: number } | null {
++  if (principalPaise <= ZERO) return null;
++  if (principalPaise % DEFAULT_DAILY_DIVISOR !== ZERO) return null;
++  return {
++    installmentAmountPaise: principalPaise / DEFAULT_DAILY_DIVISOR,
++    installmentCount: DEFAULT_DAILY_INSTALLMENT_COUNT,
++  };
++}
++
++/**
++ * Single source of truth for loan arithmetic. Used by the form preview and by
++ * the server action, so what the owner sees is what gets saved.
++ * Total repayment = installment x count. Financing charge = total - principal.
++ * No rounding rule is applied: final-installment rounding is not decided yet.
++ */
++export function computeLoanTerms(input: LoanTermsInput): LoanTermsResult {
++  let installmentAmountPaise: bigint;
++  let installmentCount: number;
++
++  if (input.useDefaultTerms) {
++    if (input.repaymentFrequency !== "daily") {
++      return {
++        ok: false,
++        errors: {
++          repaymentFrequency:
++            "Standard terms are for daily repayment. Turn them off to enter monthly terms.",
++        },
++      };
++    }
++    const defaults = defaultDailyTerms(input.principalPaise);
++    if (!defaults) {
++      return {
++        ok: false,
++        errors: {
++          principal:
++            "Standard daily terms need a whole-rupee amount. Turn them off to enter custom terms.",
++        },
++      };
++    }
++    installmentAmountPaise = defaults.installmentAmountPaise;
++    installmentCount = defaults.installmentCount;
++  } else {
++    const errors: Record<string, string> = {};
++    if (input.installmentAmountPaise === undefined)
++      errors.installmentAmount = "Enter the installment amount.";
++    if (input.installmentCount === undefined)
++      errors.installmentCount = "Enter the number of installments.";
++    if (
++      input.installmentAmountPaise === undefined ||
++      input.installmentCount === undefined
++    )
++      return { ok: false, errors };
++    installmentAmountPaise = input.installmentAmountPaise;
++    installmentCount = input.installmentCount;
++  }
++
++  const totalRepaymentPaise =
++    installmentAmountPaise * BigInt(installmentCount);
++  const financingChargePaise = totalRepaymentPaise - input.principalPaise;
++
++  if (financingChargePaise < ZERO) {
++    return {
++      ok: false,
++      errors: {
++        installmentAmount:
++          "The installments add up to less than the money lent. Increase the installment amount or count.",
++      },
++    };
++  }
++
++  return {
++    ok: true,
++    terms: {
++      principalPaise: input.principalPaise,
++      installmentAmountPaise,
++      installmentCount,
++      totalRepaymentPaise,
++      financingChargePaise,
++    },
++  };
++}
+diff --git a/src/lib/money.test.ts b/src/lib/money.test.ts
+new file mode 100644
+index 0000000..043c812
+--- /dev/null
++++ b/src/lib/money.test.ts
+@@ -0,0 +1,68 @@
++import { describe, expect, it } from "vitest";
++import {
++  formatPaise,
++  paiseToRupeesString,
++  parseRupeesToPaise,
++} from "@/lib/money";
++
++describe("parseRupeesToPaise", () => {
++  it("parses whole rupees, commas and the rupee sign", () => {
++    expect(parseRupeesToPaise("10000")).toBe(BigInt(1000000));
++    expect(parseRupeesToPaise("10,000")).toBe(BigInt(1000000));
++    expect(parseRupeesToPaise(" ₹1,00,000 ")).toBe(BigInt(10000000));
++  });
++
++  it("parses paise exactly, without floating point", () => {
++    expect(parseRupeesToPaise("100.5")).toBe(BigInt(10050));
++    expect(parseRupeesToPaise("100.05")).toBe(BigInt(10005));
++    expect(parseRupeesToPaise("0.1")).toBe(BigInt(10));
++    expect(parseRupeesToPaise("19.99")).toBe(BigInt(1999));
++  });
++
++  it("stays exact beyond Number.MAX_SAFE_INTEGER", () => {
++    expect(parseRupeesToPaise("99999999999.99")).toBe(BigInt("9999999999999"));
++    expect(parseRupeesToPaise("999999999999.99")).toBe(
++      BigInt("99999999999999"),
++    );
++  });
++
++  it("rejects invalid input", () => {
++    for (const bad of [
++      "",
++      "abc",
++      "-100",
++      "1e5",
++      "10.123",
++      "10.",
++      ".5",
++      "1,0,0.0.0",
++      "1234567890123",
++    ])
++      expect(parseRupeesToPaise(bad), bad).toBeNull();
++  });
++});
++
++describe("formatPaise", () => {
++  it("uses Indian digit grouping", () => {
++    expect(formatPaise(BigInt(0))).toBe("₹0");
++    expect(formatPaise(BigInt(500000))).toBe("₹5,000");
++    expect(formatPaise(BigInt(1200000))).toBe("₹12,000");
++    expect(formatPaise(BigInt(10000000))).toBe("₹1,00,000");
++    expect(formatPaise(BigInt(1000000000))).toBe("₹1,00,00,000");
++  });
++
++  it("shows paise only when non-zero", () => {
++    expect(formatPaise(BigInt(1050))).toBe("₹10.50");
++    expect(formatPaise(BigInt(1005))).toBe("₹10.05");
++    expect(formatPaise(BigInt(-1050))).toBe("-₹10.50");
++  });
++});
++
++describe("paiseToRupeesString", () => {
++  it("round-trips with parseRupeesToPaise", () => {
++    for (const p of [BigInt(0), BigInt(100), BigInt(1050), BigInt(1005)])
++      expect(parseRupeesToPaise(paiseToRupeesString(p))).toBe(p);
++    expect(paiseToRupeesString(BigInt(1000000))).toBe("10000");
++    expect(paiseToRupeesString(BigInt(1005))).toBe("10.05");
++  });
++});
+diff --git a/src/lib/money.ts b/src/lib/money.ts
+new file mode 100644
+index 0000000..e599d64
+--- /dev/null
++++ b/src/lib/money.ts
+@@ -0,0 +1,47 @@
++// Money is always integer paise held in bigint. Never use number for money.
++// Note: tsconfig targets ES2017, so bigint literals (100n) do not compile;
++// use BigInt(...) constants instead.
++
++export const ZERO = BigInt(0);
++const HUNDRED = BigInt(100);
++
++/**
++ * Parses a rupee amount typed by a person into paise.
++ * Accepts "10000", "10,000", "₹10,000.50". At most 12 whole-rupee digits and
++ * 2 decimal places. Returns null for anything else.
++ */
++export function parseRupeesToPaise(input: string): bigint | null {
++  const cleaned = input.replace(/[\s,₹]/g, "");
++  const match = /^(\d{1,12})(?:\.(\d{1,2}))?$/.exec(cleaned);
++  if (!match) return null;
++  const rupees = BigInt(match[1]);
++  const paise = BigInt((match[2] ?? "").padEnd(2, "0") || "0");
++  return rupees * HUNDRED + paise;
++}
++
++/** Plain rupee string for form inputs, e.g. 1050000n -> "10500", 1050050n -> "10500.50". */
++export function paiseToRupeesString(paise: bigint): string {
++  const negative = paise < ZERO;
++  const abs = negative ? -paise : paise;
++  const rupees = abs / HUNDRED;
++  const rest = abs % HUNDRED;
++  const fraction = rest === ZERO ? "" : `.${rest.toString().padStart(2, "0")}`;
++  return `${negative ? "-" : ""}${rupees.toString()}${fraction}`;
++}
++
++function groupIndian(digits: string): string {
++  if (digits.length <= 3) return digits;
++  const lastThree = digits.slice(-3);
++  const rest = digits.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ",");
++  return `${rest},${lastThree}`;
++}
++
++/** Display format with Indian digit grouping, e.g. 1200000n -> "₹12,000". */
++export function formatPaise(paise: bigint): string {
++  const negative = paise < ZERO;
++  const abs = negative ? -paise : paise;
++  const rupees = groupIndian((abs / HUNDRED).toString());
++  const rest = abs % HUNDRED;
++  const fraction = rest === ZERO ? "" : `.${rest.toString().padStart(2, "0")}`;
++  return `${negative ? "-" : ""}₹${rupees}${fraction}`;
++}
+diff --git a/src/lib/validation/loan.test.ts b/src/lib/validation/loan.test.ts
+new file mode 100644
+index 0000000..1bea1ae
+--- /dev/null
++++ b/src/lib/validation/loan.test.ts
+@@ -0,0 +1,68 @@
++import { describe, expect, it } from "vitest";
++import { loanInput } from "@/lib/validation/loan";
++
++const customerId = "2f6c3c1e-8b0a-4f55-9a3e-6f4d1c9b7a10";
++const base = { customerId, principal: "10,000", repaymentFrequency: "daily" };
++
++describe("loanInput", () => {
++  it("parses money to bigint paise", () => {
++    const r = loanInput.parse({
++      ...base,
++      installmentAmount: "100.50",
++      installmentCount: "120",
++    });
++    expect(r.principal).toBe(BigInt(1000000));
++    expect(r.installmentAmount).toBe(BigInt(10050));
++    expect(r.installmentCount).toBe(120);
++    expect(r.useDefaultTerms).toBe(false);
++  });
++
++  it("reads the standard-terms checkbox", () => {
++    expect(loanInput.parse({ ...base, useDefaultTerms: "on" }).useDefaultTerms).toBe(
++      true,
++    );
++  });
++
++  it("treats empty optional fields as missing", () => {
++    const r = loanInput.parse({
++      ...base,
++      installmentAmount: "",
++      installmentCount: "",
++      firstCollectionDate: "",
++      negotiatedTerms: "  ",
++    });
++    expect(r.installmentAmount).toBeUndefined();
++    expect(r.installmentCount).toBeUndefined();
++    expect(r.firstCollectionDate).toBeUndefined();
++    expect(r.negotiatedTerms).toBeUndefined();
++  });
++
++  it("rejects bad values", () => {
++    const bad = [
++      { ...base, principal: "0" },
++      { ...base, principal: "abc" },
++      { ...base, principal: "-5" },
++      { ...base, repaymentFrequency: "weekly" },
++      { ...base, installmentCount: "0" },
++      { ...base, installmentCount: "1001" },
++      { ...base, installmentCount: "12.5" },
++      { ...base, installmentAmount: "0" },
++      { ...base, firstCollectionDate: "31/12/2026" },
++      { ...base, customerId: "not-a-uuid" },
++    ];
++    for (const input of bad)
++      expect(loanInput.safeParse(input).success, JSON.stringify(input)).toBe(
++        false,
++      );
++  });
++
++  it("never accepts a loan reference or status from the form", () => {
++    const r = loanInput.parse({
++      ...base,
++      loanReference: "JKF-99999",
++      status: "approved",
++    });
++    expect("loanReference" in r).toBe(false);
++    expect("status" in r).toBe(false);
++  });
++});
+diff --git a/src/lib/validation/loan.ts b/src/lib/validation/loan.ts
+new file mode 100644
+index 0000000..cdaaebd
+--- /dev/null
++++ b/src/lib/validation/loan.ts
+@@ -0,0 +1,50 @@
++import { z } from "zod";
++import { MAX_INSTALLMENT_COUNT } from "@/lib/loan-terms";
++import { parseRupeesToPaise, ZERO } from "@/lib/money";
++
++const emptyToUndefined = (v: unknown) =>
++  typeof v === "string" && v.trim() === "" ? undefined : v;
++
++const optional = <T extends z.ZodType>(schema: T) =>
++  z.preprocess(emptyToUndefined, schema.optional());
++
++const rupees = (message: string) =>
++  z
++    .string()
++    .refine((v) => parseRupeesToPaise(v) !== null, message)
++    .transform((v) => parseRupeesToPaise(v) as bigint)
++    .refine((v) => v > ZERO, "Amount must be greater than zero.");
++
++/**
++ * Field-level parsing only. Cross-field arithmetic (default terms, totals,
++ * financing charge) lives in computeLoanTerms.
++ */
++export const loanInput = z.object({
++  customerId: z.uuid(),
++  principal: rupees("Enter the amount in rupees, for example 10000."),
++  repaymentFrequency: z.enum(["daily", "monthly"], {
++    error: "Choose daily or monthly.",
++  }),
++  useDefaultTerms: z
++    .string()
++    .optional()
++    .transform((v) => v === "on"),
++  installmentAmount: optional(
++    rupees("Enter the installment in rupees, for example 100."),
++  ),
++  installmentCount: optional(
++    z
++      .string()
++      .trim()
++      .regex(/^\d{1,4}$/, "Enter a whole number of installments.")
++      .transform(Number)
++      .refine(
++        (n) => n >= 1 && n <= MAX_INSTALLMENT_COUNT,
++        `Enter a number between 1 and ${MAX_INSTALLMENT_COUNT}.`,
++      ),
++  ),
++  firstCollectionDate: optional(z.iso.date("Enter a valid date.")),
++  negotiatedTerms: optional(z.string().trim().max(2000)),
++});
++
++export type LoanInput = z.infer<typeof loanInput>;

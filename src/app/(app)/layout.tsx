@@ -1,8 +1,10 @@
 import { Suspense } from "react";
 import { Sidebar } from "@/components/layout/sidebar";
 import { requireUser } from "@/lib/auth";
+import { connection } from "next/server";
 
 async function AuthGate({ children }: { children: React.ReactNode }) {
+  await connection();
   await requireUser();
   return <>{children}</>;
 }
